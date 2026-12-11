@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "walnut-press-eq"
+version = "1.0.0"
+description = "Walnut kernel screw-press cake residual oil micro-batch sharded reduction and permutation equivalence engine"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+walnut-press-eq = "walnut_press_eq.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

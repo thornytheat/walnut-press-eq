@@ -1,0 +1,43 @@
+{
+  "plant_code": "YUNNAN-PRESS-04",
+  "default_recipe_ver": "press-v2026.04",
+  "expellers": [
+    {
+      "expeller_id": "EX-01",
+      "screw_stages": 4,
+      "rated_feed_kg_hr": 420.0,
+      "barrel_temp_min_c": 22.0,
+      "barrel_temp_max_c": 148.0,
+      "auger_rpm_min": 8.0,
+      "auger_rpm_max": 48.0,
+      "cake_gap_min_mm": 0.45,
+      "cake_gap_max_mm": 3.8
+    },
+    {
+      "expeller_id": "EX-02",
+      "screw_stages": 4,
+      "rated_feed_kg_hr": 420.0,
+      "barrel_temp_min_c": 22.0,
+      "barrel_temp_max_c": 148.0,
+      "auger_rpm_min": 8.0,
+      "auger_rpm_max": 48.0,
+      "cake_gap_min_mm": 0.45,
+      "cake_gap_max_mm": 3.8
+    },
+    {
+      "expeller_id": "EX-03",
+      "screw_stages": 5,
+      "rated_feed_kg_hr": 510.0,
+      "barrel_temp_min_c": 20.0,
+      "barrel_temp_max_c": 152.0,
+      "auger_rpm_min": 6.0,
+      "auger_rpm_max": 44.0,
+      "cake_gap_min_mm": 0.4,
+      "cake_gap_max_mm": 4.0
+    }
+  ],
+  "physical_residual_oil_bounds_pct": [1.5, 28.0],
+  "default_ridge_lambda": 0.08,
+  "default_learning_rate": 0.045,
+  "max_grad_norm": 4.0
+}
