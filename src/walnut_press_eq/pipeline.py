@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -11,6 +12,8 @@ from .cake_gradient.service import CakeGradientService
 from .expeller_guard.service import ExpellerGuardService
 from .kernel_intake.contracts import PressWindowSpec
 from .kernel_intake.service import KernelIntakeService
+from .line_calibration.contracts import CalibrationGateConfig, LineCalibrationState
+from .line_calibration.service import LineCalibrationService
 from .oil_standard.contracts import NutScalerProfile
 from .oil_standard.service import OilStandardService
 from .press_archive.contracts import ShardCommitRow
@@ -19,18 +22,30 @@ from .residual_eval.service import ResidualEvalService
 
 
 class WalnutPressOrchestrator:
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        calibration_gate: CalibrationGateConfig | dict[str, Any] | None = None,
+    ) -> None:
         self.intake = KernelIntakeService()
         self.standard = OilStandardService()
         self.guard = ExpellerGuardService()
         self.reducer = AugerReduceService()
         self.gradient = CakeGradientService()
         self.archive = PressArchiveService(db_path=db_path)
+        self.calibrator = LineCalibrationService(
+            self.intake, self.standard, self.guard, gate_config=calibration_gate
+        )
+        # Conventional alias for callers that prefer the feature-domain name.
+        self.calibration = self.calibrator
         self.evaluator = ResidualEvalService(
             self.intake, self.standard, self.guard, self.reducer, self.gradient
         )
         self._profiles: dict[str, NutScalerProfile] = {}
+        self._calibration_states: dict[str, LineCalibrationState] = {}
+        self._retract_lock = threading.RLock()
         self._model, self._accumulator = self._init_runtime_state()
+        self._load_persisted_calibration(self._model.recipe_ver)
 
     def close(self) -> None:
         self.archive.close()
@@ -68,6 +83,21 @@ class WalnutPressOrchestrator:
         )
         return model, self.gradient.create_accumulator(active.recipe_ver, model.dim)
 
+    def _load_persisted_calibration(self, recipe_ver: str) -> None:
+        """Restore the governed line calibration after a process restart."""
+
+        row = self.archive.get_calibration_state(recipe_ver)
+        if row is None:
+            return
+        try:
+            state = LineCalibrationState.from_dict(row["state"])
+        except (KeyError, ValueError, TypeError):
+            return
+        self._calibration_states[recipe_ver] = state
+        # The governed pooled-clean profile takes precedence over the legacy
+        # first-batch bootstrap profile stored on the recipe row.
+        self._profiles[recipe_ver] = state.profile
+
     @property
     def active_recipe_ver(self) -> str:
         return self._model.recipe_ver
@@ -75,6 +105,44 @@ class WalnutPressOrchestrator:
     @property
     def current_model(self) -> PressRidgeModel:
         return self._model
+
+    def calibration_state(self, recipe_ver: str | None = None) -> dict[str, Any]:
+        """Return the current line-calibration governance snapshot for a recipe."""
+
+        ver = recipe_ver or self._model.recipe_ver
+        state = self._calibration_states.get(ver)
+        if state is None:
+            row = self.archive.get_calibration_state(ver)
+            if row is not None:
+                state = LineCalibrationState.from_dict(row["state"])
+                self._calibration_states[ver] = state
+                self._profiles[ver] = state.profile
+        if state is None:
+            return {
+                "recipe_ver": ver,
+                "calibration_revision": 0,
+                "revision": 0,
+                "status": "provisional",
+                "ready": False,
+                "enabled": False,
+                "available": False,
+                "readiness": {
+                    "ready": False,
+                    "status": "provisional",
+                    "expeller_count": 0,
+                    "clean_sample_count": 0,
+                    "shard_count": 0,
+                    "constant_columns": [],
+                    "reasons": ["no_calibration_evidence"],
+                },
+                "source_shard_ids": [],
+            }
+        payload = state.to_dict()
+        payload["available"] = True
+        return payload
+
+    # Common alternative name for the governance snapshot accessor.
+    get_calibration_state = calibration_state
 
     def register_recipe(
         self,
@@ -101,12 +169,22 @@ class WalnutPressOrchestrator:
     def _profile_for_recipe(self, recipe_ver: str, slots: Sequence[Any]) -> NutScalerProfile:
         if recipe_ver in self._profiles:
             return self._profiles[recipe_ver]
+        cal_row = self.archive.get_calibration_state(recipe_ver)
+        if cal_row is not None:
+            try:
+                state = LineCalibrationState.from_dict(cal_row["state"])
+            except (KeyError, ValueError, TypeError):
+                state = None
+            if state is not None:
+                self._calibration_states[recipe_ver] = state
+                self._profiles[recipe_ver] = state.profile
+                return state.profile
         recipe_row = self.archive.get_recipe(recipe_ver)
         if recipe_row.scaler_payload and "axes" in recipe_row.scaler_payload:
             profile = NutScalerProfile.from_dict(recipe_row.scaler_payload)
             self._profiles[recipe_ver] = profile
             return profile
-        profile = self.standard.fit_profile(slots, recipe_ver=recipe_ver)
+        profile = self.calibrator.derive_clean_profile(recipe_ver, slots)
         self._profiles[recipe_ver] = profile
         self.archive.register_recipe(
             recipe_row.recipe_ver, recipe_row.ridge_lambda, recipe_row.learning_rate,
@@ -164,6 +242,7 @@ class WalnutPressOrchestrator:
         receipt = self.archive.commit_shard_checkpoint(
             batch_id, shard_id, recipe_ver, idempotency_key, expected_rev,
             merged_pack, post_model, summary, [slot.row.to_dict() for slot in slots],
+            window=window,
         )
         if receipt.replayed:
             ckpt = self.archive.latest_checkpoint(recipe_ver)
@@ -171,6 +250,12 @@ class WalnutPressOrchestrator:
                 post_model = PressRidgeModel.from_dict(ckpt.model_payload)
         else:
             self._model, self._accumulator = post_model, fresh_acc
+
+        # Re-derive the deterministic line calibration from every committed
+        # clean shard for this recipe.  This is what prevents the first
+        # single-machine batch (and its fly points) from permanently fixing
+        # the whole-line baseline.
+        calibration_state = self._refresh_line_calibration(recipe_ver)
 
         residual_audit = self.evaluator.reconcile_residuals(pre_model, post_model, all_vectors, all_verdicts)
         result: dict[str, Any] = {
@@ -182,6 +267,11 @@ class WalnutPressOrchestrator:
             "step_outcome": step_outcome.to_dict(),
             "residual_audit": residual_audit.to_dict(),
             "model": post_model.to_dict(),
+            "calibration": calibration_state.to_dict(),
+            "line_calibration": calibration_state.to_dict(),
+            "calibration_state": calibration_state.to_dict(),
+            "calibration_ready": calibration_state.ready,
+            "calibration_status": calibration_state.status,
         }
         if payload.get("verify_parity", False):
             rows = [self.intake.coerce_row(item) for item in raw_records]
@@ -190,40 +280,143 @@ class WalnutPressOrchestrator:
             ).to_dict()
         return result
 
-    def _recompute_from_shards(
-        self, recipe_ver: str, remaining_shards: list[ShardCommitRow]
-    ) -> tuple[PressRidgeModel, ReducedPressSummary]:
+    def _recipe_runtime_params(self, recipe_ver: str) -> tuple[float, float, float]:
         recipe_row = self.archive.get_recipe(recipe_ver)
+        return recipe_row.ridge_lambda, recipe_row.learning_rate, recipe_row.max_grad_norm
+
+    def _build_canonical_clean_line(
+        self, recipe_ver: str, remaining_shards: list[ShardCommitRow]
+    ) -> tuple[PressRidgeModel, ReducedPressSummary, LineCalibrationState, Any]:
+        """Rebuild the canonical clean whole-batch state from remaining shards.
+
+        The calibration is re-derived from the pooled guard-clean records of
+        *all* remaining committed shards (independent of their arrival order or
+        micro-batch slicing), and the ridge weights are accumulated against a
+        fresh recipe model in a single normalized step.  The result therefore
+        equals a clean whole-batch alignment of exactly the surviving records.
+        """
+
+        ridge_lambda, learning_rate, max_grad_norm = self._recipe_runtime_params(recipe_ver)
         model = self.gradient.init_model(
-            recipe_ver, ridge_lambda=recipe_row.ridge_lambda,
-            learning_rate=recipe_row.learning_rate, max_grad_norm=recipe_row.max_grad_norm,
+            recipe_ver, ridge_lambda=ridge_lambda, learning_rate=learning_rate, max_grad_norm=max_grad_norm
         )
         if not remaining_shards:
-            return model, self.reducer.finalize_summary(self.reducer.empty_pack("ROLLBACK-EMPTY", recipe_ver, model.dim))
-
-        packs: list[ShardMomentPack] = []
-        for shard in sorted(remaining_shards, key=lambda s: (s.created_at, s.shard_id)):
-            slots, _ = self.intake.ingest_rows(shard.records_payload)
-            vecs = self.standard.transform_slots(slots, self._profile_for_recipe(recipe_ver, slots))
-            verdicts, _ = self.guard.evaluate_shard(shard.shard_id, vecs)
-            packs.append(self.reducer.reduce_vectors(vecs, verdicts, shard.shard_id, recipe_ver))
-            acc = self.gradient.accumulate_micro_batch(
-                model, self.gradient.create_accumulator(recipe_ver, model.dim), vecs, verdicts
+            empty_summary = self.reducer.finalize_summary(
+                self.reducer.empty_pack("ROLLBACK-EMPTY", recipe_ver, model.dim)
             )
-            model, _, _ = self.gradient.apply_accumulated_step(model, acc)
+            bundle = self.calibrator.build_clean_calibration(recipe_ver, [])
+            return model, empty_summary, bundle.state, bundle
 
-        merged = self.reducer.merge_many(packs, recipe_ver, "ROLLBACK-MERGED")
-        return model, self.reducer.finalize_summary(merged)
+        latest = self.archive.latest_checkpoint(recipe_ver)
+        revision = latest.revision_no if latest is not None else 0
+        bundle = self.calibrator.build_clean_calibration(
+            recipe_ver, remaining_shards, calibration_revision=revision
+        )
+        state = bundle.state
+        if not bundle.vectors:
+            empty_summary = self.reducer.finalize_summary(
+                self.reducer.empty_pack("ROLLBACK-EMPTY", recipe_ver, model.dim)
+            )
+            return model, empty_summary, state, bundle
+
+        merged_pack = self.reducer.reduce_vectors(
+            list(bundle.vectors), list(bundle.verdicts), "LINE-CLEAN-MERGED", recipe_ver
+        )
+        summary = self.reducer.finalize_summary(merged_pack)
+        acc = self.gradient.create_accumulator(recipe_ver, model.dim)
+        acc = self.gradient.accumulate_micro_batch(model, acc, list(bundle.vectors), list(bundle.verdicts))
+        rebuilt_model, _, _ = self.gradient.apply_accumulated_step(model, acc)
+        return rebuilt_model, summary, state, bundle
+
+    def _refresh_line_calibration(self, recipe_ver: str) -> LineCalibrationState:
+        """Recompute and persist the governed calibration for committed shards."""
+
+        shards = self.archive.list_shards(recipe_ver=recipe_ver, status="COMMITTED")
+        latest = self.archive.latest_checkpoint(recipe_ver)
+        revision = latest.revision_no if latest is not None else 0
+        state = self.calibrator.build_clean_calibration(
+            recipe_ver, shards, calibration_revision=revision, materialize_vectors=False
+        ).state
+        self.archive.upsert_calibration_state(state.to_dict())
+        self._calibration_states[recipe_ver] = state
+        self._profiles[recipe_ver] = state.profile
+        return state
 
     def retract_shard(
-        self, shard_id: str, reason: str = "late_expeller_fault", expected_revision: int | None = None
+        self,
+        shard_id: str,
+        reason: str = "late_expeller_fault",
+        expected_revision: int | None = None,
+        *,
+        idempotency_key: str | None = None,
+        replay: bool = False,
     ) -> dict[str, Any]:
-        outcome = self.archive.retract_shard(shard_id, reason, self._recompute_from_shards, expected_revision)
-        ckpt = self.archive.latest_checkpoint(outcome.recipe_ver)
-        if ckpt is not None:
-            self._model = PressRidgeModel.from_dict(ckpt.model_payload)
-            self._accumulator = self.gradient.create_accumulator(self._model.recipe_ver, self._model.dim)
-        return {"retraction": outcome.to_dict(), "latest_checkpoint": None if ckpt is None else ckpt.to_dict()}
+        with self._retract_lock:
+            rebuilt_holder: dict[str, Any] = {}
+
+            def recompute_fn(
+                recipe_ver: str, remaining_shards: list[ShardCommitRow]
+            ) -> tuple[PressRidgeModel, ReducedPressSummary]:
+                rebuilt_model, rebuilt_summary, calibration_state, bundle = self._build_canonical_clean_line(
+                    recipe_ver, remaining_shards
+                )
+                rebuilt_holder["state"] = calibration_state
+                rebuilt_holder["bundle"] = bundle
+                rebuilt_holder["model"] = rebuilt_model
+                return rebuilt_model, rebuilt_summary
+
+            outcome = self.archive.retract_shard(
+                shard_id,
+                reason,
+                recompute_fn,
+                expected_revision,
+                idempotency_key=idempotency_key,
+                replay_duplicate=replay,
+            )
+            ckpt = self.archive.latest_checkpoint(outcome.recipe_ver)
+            if ckpt is not None:
+                self._model = PressRidgeModel.from_dict(ckpt.model_payload)
+                self._accumulator = self.gradient.create_accumulator(
+                    self._model.recipe_ver, self._model.dim
+                )
+
+            residual_audit = None
+            if outcome.replayed:
+                # Concurrent/restart retry: restore the original receipt's
+                # calibration snapshot instead of rebuilding again.
+                persisted = self.archive.get_calibration_state(outcome.recipe_ver)
+                if persisted is not None:
+                    state = LineCalibrationState.from_dict(persisted["state"])
+                    self._calibration_states[outcome.recipe_ver] = state
+                    self._profiles[outcome.recipe_ver] = state.profile
+            else:
+                state = rebuilt_holder.get("state")
+                if state is not None:
+                    self.archive.upsert_calibration_state(state.to_dict())
+                    self._calibration_states[outcome.recipe_ver] = state
+                    self._profiles[outcome.recipe_ver] = state.profile
+                bundle = rebuilt_holder.get("bundle")
+                rebuilt_model = rebuilt_holder.get("model")
+                if bundle is not None and rebuilt_model is not None and bundle.vectors:
+                    ridge_lambda, learning_rate, max_grad_norm = self._recipe_runtime_params(outcome.recipe_ver)
+                    pre_model = self.gradient.init_model(
+                        outcome.recipe_ver, ridge_lambda=ridge_lambda,
+                        learning_rate=learning_rate, max_grad_norm=max_grad_norm,
+                    )
+                    residual_audit = self.evaluator.reconcile_residuals(
+                        pre_model, rebuilt_model, list(bundle.vectors), list(bundle.verdicts)
+                    ).to_dict()
+
+            calibration = self.calibration_state(outcome.recipe_ver)
+            return {
+                "retraction": outcome.to_dict(),
+                "receipt": outcome.to_dict(),
+                "latest_checkpoint": None if ckpt is None else ckpt.to_dict(),
+                "calibration": calibration,
+                "calibration_ready": calibration.get("ready", False),
+                "residual_audit": residual_audit,
+                "replayed": outcome.replayed,
+            }
 
     def archive_state(self) -> dict[str, Any]:
         return self.archive.snapshot().to_dict()
@@ -291,6 +484,12 @@ class WalnutPressOrchestrator:
             }
         )
         retracted = self.retract_shard("SHARD-EX03-FAULTY", "thermocouple_fly_point_and_jam", second["receipt"]["revision_no"])
+        # A restarted/concurrent retry of the same withdrawal must be a no-op
+        # that returns the original receipt instead of creating another revision.
+        duplicate = self.retract_shard(
+            "SHARD-EX03-FAULTY", "thermocouple_fly_point_and_jam", retracted["retraction"]["new_revision"]
+        )
+        calibration_after = self.calibration_state(self.active_recipe_ver)
         offset_stats = self.reducer.reduce_scalar_series([1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0, 1e9 + 4.0, 1e9 + 5.0])
         upgrade = self.register_recipe("press-v2026.05", 0.1, 0.04, 3.5, True)
         return {
@@ -303,6 +502,16 @@ class WalnutPressOrchestrator:
             ),
             "retracted_to_revision": retracted["retraction"]["new_revision"],
             "remaining_shards_after_retract": retracted["retraction"]["remaining_shards"],
+            "duplicate_retract_replayed": bool(duplicate["retraction"].get("replayed")),
+            "duplicate_retract_revision": duplicate["retraction"]["new_revision"],
+            "duplicate_retract_checkpoint_id": duplicate["retraction"]["checkpoint_id"],
+            "retract_receipt_unchanged": (
+                duplicate["retraction"]["checkpoint_id"] == retracted["retraction"]["checkpoint_id"]
+                and duplicate["retraction"]["new_revision"] == retracted["retraction"]["new_revision"]
+            ),
+            "calibration_status_after_retract": calibration_after.get("status"),
+            "calibration_ready_after_retract": bool(calibration_after.get("ready")),
+            "calibration_expeller_count_after_retract": calibration_after.get("readiness", {}).get("expeller_count"),
             "high_offset_variance": offset_stats.variance,
             "upgraded_recipe": upgrade["active_model_recipe"],
             "version_reset_count": upgrade["version_reset_count"],

@@ -39,5 +39,11 @@
   "physical_residual_oil_bounds_pct": [1.5, 28.0],
   "default_ridge_lambda": 0.08,
   "default_learning_rate": 0.045,
-  "max_grad_norm": 4.0
+  "max_grad_norm": 4.0,
+  "calibration_gate": {
+    "min_expellers": 2,
+    "min_clean_samples": 4,
+    "variance_floor": 1e-12,
+    "require_varied_columns": true
+  }
 }

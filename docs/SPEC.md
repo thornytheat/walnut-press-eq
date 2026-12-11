@@ -85,9 +85,46 @@
 请求体：`{"shard_id": "SHARD-EX02-FAULT", "reason": "thermocouple_drift", "expected_revision": 2}`。
 状态码：`200 OK` 返回回滚后的新修订号、剩余有效分片数与重算后的模型权重摘要；修订号不匹配返回 `409 Conflict`；分片不存在返回 `404 Not Found`。
 
+撤回为按 `shard_id` 持久化的幂等动作：首次撤回在同一写事务内置 `RETRACTED`、写入 `ROLLED_BACK` 检查点与 `retraction_receipts` 回执表。重启后或并发的同一撤回重试（相同 `reason`/`idempotency_key`，或 `replay=true`）不再重算、不新增修订，直接返回原 `RetractionOutcome` 并标记 `replayed=true`（`new_revision`、`checkpoint_id` 与首次完全一致）。并发首次撤回由进程锁 + `BEGIN IMMEDIATE` + 回执主键保证仅一次生效，落败者读取并返回胜者回执。对已撤回分片发起*不同*撤回指令且未声明回放时，仍返回 `409 shard_already_retracted`。
+
+撤回后的回滚状态按剩余全部 `COMMITTED` 分片的**洁净整批**规范重建：汇总各分片（按其原始窗口重新接入）记录 → 守卫裁决 → 仅以守卫放行的活动样本拟合新的全线标定轮廓 → 以初始模型对全部剩余向量做一次统一归一化梯度步进，得到与“这些洁净记录作为一个整批、任意分批/乱序到达”完全一致的标定轴与回归权重（容差沿用 §2 的 `1e-11`）。
+
 ### 3.6 `POST /oilpress/rules`
 请求体：`{"recipe_ver": "press-v2026.05", "ridge_lambda": 0.1, "learning_rate": 0.04, "max_grad_norm": 3.5, "activate": true}`。
 状态码：`200 OK` 返回已注册版本与梯度累积器清零状态。
+
+### 3.7 全线标定启用门槛与治理快照（`calibration`）
+
+每次 `align` 成功落库后，编排器按该配方当前全部 `COMMITTED` 分片重建标定治理状态，并在响应 `calibration`（同义键 `line_calibration`、`calibration_state`）与 `GET /oilpress/calibration?recipe_ver=...` 中返回：
+
+```json
+{
+  "recipe_ver": "press-v2026.04",
+  "calibration_revision": 3,
+  "status": "line_ready",
+  "ready": true,
+  "profile": {"axes": ["版本化放缩轴"]},
+  "readiness": {
+    "ready": true,
+    "status": "line_ready",
+    "expeller_count": 3,
+    "clean_sample_count": 18,
+    "shard_count": 3,
+    "constant_columns": [],
+    "reasons": [],
+    "gate": {"min_expellers": 2, "min_clean_samples": 4, "require_varied_columns": true}
+  },
+  "source_shard_ids": ["SHARD-EX02-CLEAN", "SHARD-EX03-CLEAN"]
+}
+```
+
+启用（`ready=true`、`status="line_ready"`）必须同时满足：
+
+1. 洁净证据覆盖至少 `min_expellers`（默认 `2`）台不同榨油机——单机首报即使样本很多也只能是 `provisional`；
+2. 守卫放行（非 `masked`/`isolated` 且权重为正）的活动样本不少于 `min_clean_samples`（默认 `4`）；
+3. 六个特征列在洁净证据上均非恒定（`zero_variance=false`）；恒定出饼间隙 `cake_gap_mm` 等列会产生 `constant_feature_column:<name>` 阻断原因。
+
+未达门槛时系统仍用当前最优（首批引导或已池化洁净）轮廓完成早班预测，响应明确给出 `provisional` 与阻断原因；标定轮廓只由守卫放行样本拟合，温传飞点、卡料与非物理读数在 `expeller_guard` 阶段隔离（权重 0），不进入均值/尺度基准。门槛参数可在 `config/expeller_lines.json` 的 `calibration_gate` 或构造 `WalnutPressOrchestrator(calibration_gate={...})` 时调整。标定状态持久化于 `calibration_states` 表，重启后随编排器恢复。
 
 ## 4. CLI 命令规范
 

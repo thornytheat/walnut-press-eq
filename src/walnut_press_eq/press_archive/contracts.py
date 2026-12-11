@@ -53,6 +53,7 @@ class ShardCommitRow:
     pack_payload: dict[str, Any]
     records_payload: list[dict[str, Any]]
     created_at: str
+    window_payload: dict[str, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -84,6 +85,7 @@ class RetractionOutcome:
     recipe_ver: str
     reason: str
     checkpoint_id: str
+    replayed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -96,6 +98,7 @@ class ArchiveSnapshot:
     committed_shards: tuple[ShardCommitRow, ...]
     retracted_shards: tuple[ShardCommitRow, ...]
     latest_checkpoint: BatchCheckpoint | None
+    calibrations: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,4 +107,5 @@ class ArchiveSnapshot:
             "committed_shards": [row.to_dict() for row in self.committed_shards],
             "retracted_shards": [row.to_dict() for row in self.retracted_shards],
             "latest_checkpoint": None if self.latest_checkpoint is None else self.latest_checkpoint.to_dict(),
+            "calibrations": [dict(item) for item in self.calibrations],
         }

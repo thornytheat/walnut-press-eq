@@ -16,7 +16,8 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "Registered HTTP endpoint inventory"},
     {"method": "POST", "path": "/oilpress/batches/align", "summary": "Align press batch, reduce shards, step model"},
     {"method": "GET", "path": "/oilpress/archive", "summary": "Inspect active recipe, checkpoint, and shard ledger"},
-    {"method": "POST", "path": "/oilpress/shards/retract", "summary": "Retract faulty expeller shard and roll back"},
+    {"method": "GET", "path": "/oilpress/calibration", "summary": "Inspect line calibration gate and governed profile"},
+    {"method": "POST", "path": "/oilpress/shards/retract", "summary": "Retract faulty expeller shard and roll back (idempotent retry)"},
     {"method": "POST", "path": "/oilpress/rules", "summary": "Register and activate press recipe version"},
 )
 
@@ -79,6 +80,18 @@ class WalnutPressRequestHandler(BaseHTTPRequestHandler):
                 snap = self.server.orchestrator.archive_state()
             self._send_json(HTTPStatus.OK, snap)
             return
+        if path == "/oilpress/calibration":
+            query = urlparse(self.path).query
+            recipe_ver = None
+            for pair in query.split("&"):
+                if pair.startswith("recipe_ver="):
+                    from urllib.parse import unquote
+
+                    recipe_ver = unquote(pair.split("=", 1)[1]).strip() or None
+            with self.server.state_lock:
+                body = self.server.orchestrator.calibration_state(recipe_ver)
+            self._send_json(HTTPStatus.OK, body)
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found", "message": f"unknown route: GET {path}"})
 
     def do_POST(self) -> None:
@@ -100,9 +113,16 @@ class WalnutPressRequestHandler(BaseHTTPRequestHandler):
                 if not shard_id:
                     raise ValueError("shard_id is required")
                 expected_rev = None if payload.get("expected_revision") is None else int(payload["expected_revision"])
+                retract_idem = payload.get("idempotency_key") or payload.get("retract_idempotency_key")
+                idempotency_key = str(retract_idem).strip() if retract_idem else None
+                replay = bool(payload.get("replay", payload.get("idempotent_retry", False)))
                 with self.server.state_lock:
                     result = self.server.orchestrator.retract_shard(
-                        shard_id, str(payload.get("reason", "manual_retraction")), expected_rev
+                        shard_id,
+                        str(payload.get("reason", "manual_retraction")),
+                        expected_rev,
+                        idempotency_key=idempotency_key,
+                        replay=replay,
                     )
                 self._send_json(HTTPStatus.OK, result)
                 return

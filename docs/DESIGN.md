@@ -21,11 +21,13 @@ kernel_intake
     │                 └──> auger_reduce
     │                          └──> cake_gradient
     │                                   └──> press_archive
-    └──> residual_eval (依赖前述各子包公开契约与服务完成五态对拍与残差对账)
+    └──> line_calibration (聚合 oil_standard/expeller_guard 契约 + press_archive 分片台账)
+            └──> residual_eval (依赖前述各子包公开契约与服务完成五态对拍与残差对账)
 ```
 
 - 顶层 `pipeline.py` 编排全流程，`http_api.py` 与 `cli.py` 仅调用编排器与各子包公开接口。
 - 禁止任意两个业务子包之间形成环形导入，也不设立跨模块万能工具文件。
+- `line_calibration` 是“全线标定治理”子包：纯确定性地把已提交分片池化为洁净证据，复用 `OilStandardService` 的尺度安全矩估计与 `ExpellerGuardService` 的原始特征裁决，输出 `CalibrationGateConfig`/`CalibrationReadiness`/`LineCalibrationState`；它不持有模型、不做在线步进，只决定标定基线何时可从首批临时轮廓升级为全线轮廓，并在撤回后驱动整批重对齐。
 
 ## 3. 五态严格等价与高精度归约设计
 
@@ -62,10 +64,12 @@ kernel_intake
 
 ## 5. 持久化幂等与分片撤回回滚
 
-`press_archive` 使用 SQLite WAL 模式持久化三张核心表：规则版本表、批次检查点表与分片提交账本。
+`press_archive` 使用 SQLite WAL 模式持久化五张核心表：规则版本表、批次检查点表、分片提交账本、撤回回执台账与标定状态表。
 - 提交校验 `idempotency_key` 与负载摘要：同键同负载直接返回历史回执（`replayed=True`）；同键异负载抛出冲突异常。
 - 更新检查点校验 `expected_revision`：修订号不匹配立即拒绝并返回 409 冲突。
-- 撤回指定分片时将其状态置为 `RETRACTED`，按剩余全部 `COMMITTED` 分片在规范顺序下重新归约与步进，生成新修订号检查点，保证回滚结果与从未提交该分片完全一致。
+- 撤回指定分片时在同一 `BEGIN IMMEDIATE` 写事务中将其状态置为 `RETRACTED`，写入 `ROLLED_BACK` 检查点，并在 `retraction_receipts`（`shard_id` 主键）保存首次 `RetractionOutcome` 的完整 JSON。撤回按分片幂等：重启后或并发的同请求重试命中回执表即返回原回执（`replayed=True`，修订号/检查点不变）；进程内 `RLock` 与 SQLite 写锁 + 主键约束保证并发首次撤回只有一次落账，落败方在写事务内复查回执并返回胜者结果。不同 `reason` 的重复撤回在未显式回放时仍抛出 `shard_already_retracted`，保留旧的冲突契约。
+- 撤回重算不再复用首批时刻缓存的旧标定：编排器把剩余全部 `COMMITTED` 分片按规范顺序汇总、按各自原始窗口重新接入，经守卫裁决后仅用洁净放行样本重新拟合 `NutScalerProfile`（与单整批 `fit_profile` 同算法，保证数值逐位一致），再以初始分段岭模型对全部剩余向量做单次统一归一化步进，生成新修订号检查点。因此回滚结果与“该故障首批从未提交、剩余洁净记录以任意分批/乱序到达后作为整批对齐”完全一致，标定轴与权重在 `1e-11` 容差内（实测同构数据为 0.0 偏差）。
+- 标定门槛（`CalibrationGateConfig`，默认 ≥2 台机台、≥4 条洁净样本、六个特征列均非恒定）决定 `provisional → line_ready` 的启用时机；单机首报或恒定间隙（如恒定 `cake_gap_mm`）即使数据量很大也不会被提升为全线标定，飞点由 `expeller_guard` 隔离后天然排除在标定矩之外。每次提交与撤回后的标定快照写入 `calibration_states`，重启由编排器恢复并优先于规则行内的首批引导轮廓。
 
 ## 6. 二期演进路线图
 
